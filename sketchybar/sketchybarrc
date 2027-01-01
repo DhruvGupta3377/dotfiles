@@ -1,0 +1,74 @@
+#!/bin/bash
+
+# Dhruv's SketchyBar configuration, integrated with AeroSpace.
+
+PLUGIN_DIR="$CONFIG_DIR/plugins"
+
+source "$CONFIG_DIR/colors.sh"
+
+sketchybar --bar position=top height=32 blur_radius=0 padding_left=12 padding_right=12 color=$BAR_COLOR font_smoothing=on
+
+default=(
+  padding_left=0
+  padding_right=0
+  icon.font="Hack Nerd Font:Regular:12.5"
+  label.font="SF Mono:Semibold:12.5"
+  icon.color=$DEFAULT_ICON_COLOR
+  label.color=$DEFAULT_LABEL_COLOR
+  icon.padding_left=10
+  icon.padding_right=10
+  label.padding_left=0
+  label.padding_right=10
+  background.padding_left=4
+  background.padding_right=4
+)
+sketchybar --default "${default[@]}"
+
+# aerospace_workspace_change is sent by exec-on-workspace-change in ~/.aerospace.toml.
+sketchybar --add event aerospace_workspace_change
+
+# One item per AeroSpace workspace, named space.<workspace>. plugins/spaces.sh hides the empty ones.
+# shortcut: items are created once, so AeroSpace must be running; its after-startup-command reloads the bar.
+for workspace in $(aerospace list-workspaces --all 2>/dev/null); do
+  sketchybar --add item space.$workspace left \
+    --set space.$workspace \
+    drawing=off \
+    background.color=$TRANSPARENT \
+    background.corner_radius=5 \
+    background.height=26 \
+    background.drawing=off \
+    background.padding_left=6 \
+    background.padding_right=6 \
+    icon="$workspace" \
+    icon.font="SF Mono:Bold:14.0" \
+    icon.highlight_color=$SPACE_HIGHLIGHT_COLOR \
+    label.drawing=off \
+    label.font="sketchybar-app-font:Regular:12.5" \
+    label.y_offset=0 \
+    click_script="aerospace workspace $workspace"
+done
+
+# Refreshes all of the above when the workspace changes, when focus moves, and when displays change.
+sketchybar --add item spaces left \
+  --set spaces drawing=off updates=on script="$PLUGIN_DIR/spaces.sh" \
+  --subscribe spaces aerospace_workspace_change front_app_switched display_change system_woke
+
+sketchybar --add item chevron left \
+  --set chevron icon="›" icon.color=$BLUE label.drawing=off \
+  --add item front_app left \
+  --set front_app icon.drawing=off label.drawing=on script="$PLUGIN_DIR/front_app.sh" \
+  --subscribe front_app front_app_switched
+
+sketchybar --add item bluetooth right \
+  --set bluetooth update_freq=10 icon.drawing=on icon.padding_right=6 label.drawing=off label.max_chars=15 script="$PLUGIN_DIR/bluetooth.sh" \
+  --subscribe bluetooth system_woke \
+  --add item clock right \
+  --set clock update_freq=60 icon.drawing=off label.padding_left=8 label.padding_right=8 script="$PLUGIN_DIR/clock.sh" \
+  --add item battery right \
+  --set battery update_freq=120 icon.drawing=on icon.padding_right=6 icon.font="Hack Nerd Font:Regular:12.5" script="$PLUGIN_DIR/battery.sh" \
+  --subscribe battery system_woke power_source_change \
+  --add item timer right \
+  --set timer drawing=off update_freq=0 icon.drawing=on icon.padding_right=6 icon.font="Hack Nerd Font:Regular:12.5" script="$PLUGIN_DIR/timer.sh" click_script="$HOME/.local/bin/timer click"
+
+##### Force all scripts to run the first time (never do this in a script) #####
+sketchybar --update

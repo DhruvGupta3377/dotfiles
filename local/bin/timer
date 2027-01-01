@@ -1,0 +1,337 @@
+#!/bin/bash
+
+STATE_FILE="/tmp/sketchybar_timer_state"
+SKETCHYBAR="/opt/homebrew/bin/sketchybar"
+PLUGIN_SCRIPT="$HOME/.config/sketchybar/plugins/timer.sh"
+
+export CONFIG_DIR="$HOME/.config/sketchybar"
+export NAME="timer"
+
+parse_duration() {
+  local input="$1"
+  input="${input// /}"
+  if [ -z "$input" ]; then
+    return 1
+  fi
+
+  # Bare integer -> minutes
+  if [[ "$input" =~ ^[0-9]+$ ]]; then
+    echo $((10#$input * 60))
+    return 0
+  fi
+
+  # Colon format: MM:SS or HH:MM:SS
+  if [[ "$input" =~ ^[0-9]+:[0-9]{1,2}$ ]]; then
+    local m="${input%%:*}"
+    local s="${input##*:}"
+    echo $((10#$m * 60 + 10#$s))
+    return 0
+  fi
+  if [[ "$input" =~ ^[0-9]+:[0-9]{1,2}:[0-9]{1,2}$ ]]; then
+    local h="${input%%:*}"
+    local rest="${input#*:}"
+    local m="${rest%%:*}"
+    local s="${rest##*:}"
+    echo $((10#$h * 3600 + 10#$m * 60 + 10#$s))
+    return 0
+  fi
+
+  # Unit format: e.g. 1h30m, 25m, 90s, 1h15m30s
+  local rest="$input"
+  local total=0
+  local matched=0
+  while [ -n "$rest" ]; do
+    if [[ "$rest" =~ ^([0-9]+)(h|m|s)(.*)$ ]]; then
+      local num="${BASH_REMATCH[1]}"
+      local unit="${BASH_REMATCH[2]}"
+      rest="${BASH_REMATCH[3]}"
+      matched=1
+      case "$unit" in
+        h) total=$((total + 10#$num * 3600)) ;;
+        m) total=$((total + 10#$num * 60)) ;;
+        s) total=$((total + 10#$num)) ;;
+      esac
+    else
+      return 1
+    fi
+  done
+
+  if [ "$matched" -eq 1 ] && [ "$total" -gt 0 ]; then
+    echo "$total"
+    return 0
+  fi
+  return 1
+}
+
+format_time() {
+  local total="$1"
+  [ "$total" -lt 0 ] && total=0
+  local h=$((total / 3600))
+  local m=$(((total % 3600) / 60))
+  local s=$((total % 60))
+  if [ "$h" -gt 0 ]; then
+    printf "%d:%02d:%02d" "$h" "$m" "$s"
+  else
+    printf "%02d:%02d" "$m" "$s"
+  fi
+}
+
+read_state() {
+  STATE=""
+  END_EPOCH=0
+  REMAINING=0
+  DONE_UNTIL=0
+  LABEL=""
+  [ -f "$STATE_FILE" ] || return 1
+  while IFS='=' read -r key val; do
+    case "$key" in
+      STATE) STATE="$val" ;;
+      END_EPOCH) END_EPOCH="$val" ;;
+      REMAINING) REMAINING="$val" ;;
+      DONE_UNTIL) DONE_UNTIL="$val" ;;
+      LABEL) LABEL="$val" ;;
+    esac
+  done < "$STATE_FILE"
+  return 0
+}
+
+write_state() {
+  local state="$1"
+  local end_epoch="$2"
+  local remaining="$3"
+  local label="$4"
+  {
+    printf "STATE=%s\n" "$state"
+    printf "END_EPOCH=%s\n" "$end_epoch"
+    printf "REMAINING=%s\n" "$remaining"
+    printf "LABEL=%s\n" "$label"
+  } > "$STATE_FILE"
+}
+
+refresh_bar() {
+  "$PLUGIN_SCRIPT"
+}
+
+start_timer() {
+  local dur_str="$1"
+  shift
+  local label="$*"
+  local seconds
+  if ! seconds=$(parse_duration "$dur_str") || [ "$seconds" -le 0 ]; then
+    echo "Invalid duration: '$dur_str' (examples: 25m, 90s, 1h30m, 5:00, 25)" >&2
+    return 1
+  fi
+  local now
+  now=$(date +%s)
+  write_state "running" "$((now + seconds))" "$seconds" "$label"
+  refresh_bar
+}
+
+stop_timer() {
+  rm -f "$STATE_FILE"
+  refresh_bar
+}
+
+pause_timer() {
+  read_state || return 0
+  if [ "$STATE" = "running" ]; then
+    local now rem
+    now=$(date +%s)
+    rem=$((END_EPOCH - now))
+    [ "$rem" -lt 0 ] && rem=0
+    write_state "paused" "0" "$rem" "$LABEL"
+    refresh_bar
+  fi
+}
+
+resume_timer() {
+  read_state || return 0
+  if [ "$STATE" = "paused" ]; then
+    local now
+    now=$(date +%s)
+    write_state "running" "$((now + REMAINING))" "$REMAINING" "$LABEL"
+    refresh_bar
+  fi
+}
+
+toggle_timer() {
+  read_state || return 0
+  case "$STATE" in
+    running) pause_timer ;;
+    paused) resume_timer ;;
+    done) stop_timer ;;
+  esac
+}
+
+adjust_timer() {
+  local sign="$1"
+  local delta_str="$2"
+  local delta
+  if ! delta=$(parse_duration "$delta_str"); then
+    echo "Invalid adjustment: '$sign$delta_str'" >&2
+    return 1
+  fi
+  read_state || { echo "No active timer." >&2; return 1; }
+  if [ "$sign" = "-" ]; then
+    delta=$((-delta))
+  fi
+  local now
+  now=$(date +%s)
+  if [ "$STATE" = "running" ]; then
+    local new_end=$((END_EPOCH + delta))
+    [ "$new_end" -le "$now" ] && new_end=$((now + 1))
+    write_state "running" "$new_end" "$((new_end - now))" "$LABEL"
+    refresh_bar
+  elif [ "$STATE" = "paused" ]; then
+    local new_rem=$((REMAINING + delta))
+    [ "$new_rem" -lt 1 ] && new_rem=1
+    write_state "paused" "0" "$new_rem" "$LABEL"
+    refresh_bar
+  fi
+}
+
+prompt_timer() {
+  if read_state && { [ "$STATE" = "running" ] || [ "$STATE" = "paused" ]; }; then
+    local now rem time_str action_btn msg out btn text
+    now=$(date +%s)
+    if [ "$STATE" = "running" ]; then
+      rem=$((END_EPOCH - now))
+      time_str=$(format_time "$rem")
+      action_btn="Pause"
+      msg="Timer: $time_str remaining"
+    else
+      time_str=$(format_time "$REMAINING")
+      action_btn="Resume"
+      msg="Timer: $time_str (paused)"
+    fi
+
+    out=$(osascript -e "
+      try
+        activate
+        set res to display dialog \"$msg\" & return & \"Leave blank to $action_btn, or enter a new duration:\" default answer \"\" with title \"Timer\" buttons {\"Cancel\", \"Stop\", \"$action_btn\"} default button \"$action_btn\" cancel button \"Cancel\"
+        return (button returned of res) & \"|\" & (text returned of res)
+      on error number -128
+        return \"CANCEL|\"
+      end try
+    " 2>/dev/null)
+
+    btn="${out%%|*}"
+    text="${out#*|}"
+    case "$btn" in
+      Stop) stop_timer ;;
+      Pause|Resume)
+        text="$(printf '%s' "$text" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        if [ -n "$text" ]; then
+          read -r dur lbl <<< "$text"
+          start_timer "$dur" "$lbl"
+        else
+          toggle_timer
+        fi
+        ;;
+    esac
+  else
+    local input
+    input=$(osascript -e '
+      try
+        activate
+        set res to display dialog "Countdown duration (e.g. 25m, 90s, 1h30m):" default answer "25m" with title "Start Timer" buttons {"Cancel", "Start"} default button "Start" cancel button "Cancel"
+        return text returned of res
+      on error number -128
+        return ""
+      end try
+    ' 2>/dev/null)
+
+    input="$(printf '%s' "$input" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    if [ -n "$input" ]; then
+      read -r dur lbl <<< "$input"
+      if ! start_timer "$dur" "$lbl"; then
+        osascript -e "display notification \"Invalid duration: $dur\" with title \"Timer\"" >/dev/null 2>&1
+      fi
+    fi
+  fi
+}
+
+print_status() {
+  if ! read_state; then
+    echo "Timer is not running."
+    return 0
+  fi
+  local now
+  now=$(date +%s)
+  case "$STATE" in
+    running)
+      local rem=$((END_EPOCH - now))
+      echo "Running: $(format_time "$rem") remaining${LABEL:+ ($LABEL)}"
+      ;;
+    paused)
+      echo "Paused: $(format_time "$REMAINING") remaining${LABEL:+ ($LABEL)}"
+      ;;
+    done)
+      echo "Done${LABEL:+ ($LABEL)}"
+      ;;
+    *)
+      echo "Timer is not running."
+      ;;
+  esac
+}
+
+usage() {
+  cat <<'EOF'
+Usage:
+  timer <duration> [label]   Start countdown (e.g. 25m, 90s, 1h30m, 5:00, 25)
+  timer pause | resume       Pause or resume the active countdown
+  timer toggle               Toggle pause/resume (or dismiss when done)
+  timer stop | reset         Stop and hide the timer
+  timer +5m | -1m            Add or subtract time from active timer
+  timer prompt               Open quick macOS dialog (used by Fn+T)
+  timer status               Show remaining time
+EOF
+}
+
+cmd="${1:-}"
+case "$cmd" in
+  "")
+    if read_state; then
+      print_status
+    else
+      usage
+    fi
+    ;;
+  -h|--help|help)
+    usage
+    ;;
+  status)
+    print_status
+    ;;
+  pause|p)
+    pause_timer
+    ;;
+  resume|r)
+    resume_timer
+    ;;
+  toggle|t)
+    toggle_timer
+    ;;
+  stop|reset|cancel|clear|s)
+    stop_timer
+    ;;
+  prompt)
+    prompt_timer
+    ;;
+  click)
+    if [ "${BUTTON:-}" = "right" ]; then
+      stop_timer
+    else
+      toggle_timer
+    fi
+    ;;
+  +*)
+    adjust_timer "+" "${cmd#+}"
+    ;;
+  -*)
+    adjust_timer "-" "${cmd#-}"
+    ;;
+  *)
+    start_timer "$@"
+    ;;
+esac
